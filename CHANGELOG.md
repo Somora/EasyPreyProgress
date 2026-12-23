@@ -1,6 +1,12 @@
 # EasyPreyProgress Changelog
 All notable changes to this project will be documented in this file.
 
+## Version 1.1.10
+
+- Target Retail 12.1.7 (interface 120107); validated with mock regression tests, not in-game.
+- Exclude test sources from runtime packages.
+- Include the existing repository license and exclude development tests from the runtime package.
+
 ## Version 1.1.9 (23/10/2026)
 - Guard widget, quest, and text parsing against secret values before comparing, indexing, or calculating.
 - Remove the restricted legacy aura scan fallback; unavailable aura data no longer triggers warnings.

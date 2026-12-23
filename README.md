@@ -61,6 +61,6 @@ Available options include:
 
 ## Version
 
-Current release: `1.1.9`
+Addon version: `1.1.10`
 
-Compatible with World of Warcraft Retail `12.1.5` (interface `120105`).
+Targets World of Warcraft Retail `12.1.7` (interface `120107`); validate in the game client before release.
