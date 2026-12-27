@@ -1,6 +1,12 @@
 # EasyPreyProgress Changelog
 All notable changes to this project will be documented in this file.
 
+## Version 1.1.11
+
+- Distinguish reported live percentages from stage estimates, objective-derived estimates and ambiguous widget estimates in the bar.
+- Add opt-in Nightmare warning audio, deduplicating repeated and combined Echo/Bloody Command warnings, with a short rearm interval.
+- Add regressions for progress labels and warning transitions; preserve all themes and existing display controls.
+
 ## Version 1.1.10
 
 - Target Retail 12.1.7 (interface 120107); validated with mock regression tests, not in-game.

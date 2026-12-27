@@ -26,6 +26,7 @@ local DEFAULTS = {
     showPercentText = true,
     showTrapText = true,
     showWarningText = true,
+    warningSound = false,
     shown = true,
     showWithoutActivePrey = false,
     onlyShowInPreyZone = true,
@@ -452,17 +453,21 @@ local function extractProgressPercentFromInfo(info, tooltipText)
         for _, fieldName in ipairs(directFields) do
             local value = safeToNumber(publicField(info, fieldName))
             if type(value) == "number" then
+                -- Generic progress/value fields have no percentage contract in
+                -- the current Prey widget schema; retain their estimate but
+                -- never advertise it as a confirmed live percentage.
+                local kind = (fieldName == "progress" or fieldName == "progressValue") and "widget" or "live"
                 if value >= 0 and value <= 1 then
-                    return clamp(value * 100, 0, 100)
+                    return clamp(value * 100, 0, 100), kind
                 end
-                return clamp(value, 0, 100)
+                return clamp(value, 0, 100), kind
             end
         end
 
         local current = safeToNumber(publicField(info, "barValue")) or safeToNumber(publicField(info, "value")) or safeToNumber(publicField(info, "currentValue"))
         local maximum = safeToNumber(publicField(info, "barMax")) or safeToNumber(publicField(info, "maxValue")) or safeToNumber(publicField(info, "totalValue")) or safeToNumber(publicField(info, "total")) or safeToNumber(publicField(info, "max"))
         if type(current) == "number" and type(maximum) == "number" and maximum > 0 then
-            return clamp((current / maximum) * 100, 0, 100)
+            return clamp((current / maximum) * 100, 0, 100), "widget"
         end
 
 
@@ -471,7 +476,9 @@ local function extractProgressPercentFromInfo(info, tooltipText)
     if type(publicValue(tooltipText)) == "string" then
         local pct = tonumber(tooltipText:match("(%d+)%s*%%"))
         if pct then
-            return clamp(pct, 0, 100)
+            -- A percent inside an arbitrary tooltip may describe a mechanic,
+            -- not an exact hunt percentage, so mark it as a widget estimate.
+            return clamp(pct, 0, 100), "widget"
         end
     end
 
@@ -925,12 +932,13 @@ local function readPreyFieldsFromFrame(frameRef)
             if type(publicValue(tooltipText)) ~= "string" then
                 tooltipText = nil
             end
-            local percent = extractProgressPercentFromInfo(value, tooltipText)
+            local percent, percentKind = extractProgressPercentFromInfo(value, tooltipText)
             if progressState ~= nil or tooltipText ~= nil or percent ~= nil then
                 return {
                     progressState = progressState,
                     tooltip = tooltipText,
                     percent = percent,
+                    percentKind = percentKind,
                     source = candidate.source,
                 }
             end
@@ -963,7 +971,7 @@ local function installPreyWidgetHook()
 
         local tooltipText = publicField(widgetInfo, "tooltip")
         local progressState = safeToNumber(publicField(widgetInfo, "progressState"))
-        local percent = extractProgressPercentFromInfo(widgetInfo, tooltipText)
+        local percent, percentKind = extractProgressPercentFromInfo(widgetInfo, tooltipText)
         local source = "widgetInfo"
 
         if progressState == nil or tooltipText == nil or percent == nil then
@@ -971,7 +979,10 @@ local function installPreyWidgetHook()
             if frameData then
                 progressState = progressState or frameData.progressState
                 tooltipText = tooltipText or frameData.tooltip
-                percent = percent or frameData.percent
+                if percent == nil then
+                    percent = frameData.percent
+                    percentKind = frameData.percentKind
+                end
                 source = frameData.source or source
             end
         end
@@ -980,6 +991,7 @@ local function installPreyWidgetHook()
             progressState = progressState,
             tooltip = tooltipText,
             percent = percent,
+            percentKind = percentKind,
             questID = getActivePreyQuestID(),
             seenAt = GetTime and GetTime() or 0,
             source = source,
@@ -1021,6 +1033,7 @@ local function refreshWidgetCacheFromFrame()
         progressState = frameData.progressState,
         tooltip = frameData.tooltip,
         percent = frameData.percent,
+        percentKind = frameData.percentKind,
         questID = getActivePreyQuestID(),
         seenAt = GetTime and GetTime() or 0,
         source = frameData.source,
@@ -1042,12 +1055,12 @@ local function extractObjectivePercent(questID)
     end
 
     if not C_QuestLog or not C_QuestLog.GetQuestObjectives then
-        return questBarPct
+        return questBarPct, questBarPct ~= nil and "live" or nil
     end
 
     local objectives = C_QuestLog.GetQuestObjectives(questID)
     if type(publicValue(objectives)) ~= "table" then
-        return questBarPct
+        return questBarPct, questBarPct ~= nil and "live" or nil
     end
 
     local totalFulfilled = 0
@@ -1086,11 +1099,58 @@ local function extractObjectivePercent(questID)
         objectivePct = clamp((totalFulfilled / totalRequired) * 100, 0, 100)
     end
 
-    if objectivePct and questBarPct then
-        return math.max(objectivePct, questBarPct)
+    -- Retain the existing numeric selection, while distinguishing objective
+    -- ratios (derived estimates) from a percentage provided by the game.
+    if questBarPct ~= nil and (objectivePct == nil or questBarPct >= objectivePct) then
+        return questBarPct, "live"
     end
+    if objectivePct ~= nil then return objectivePct, "objective" end
+    return nil
+end
 
-    return objectivePct or questBarPct
+-- Keep the audio edge detector separate from visual text and widgets. A
+-- component is armed again only after two seconds of observed absence.
+-- Combined warnings play once; dismissing only one of them does not beep.
+local warningSoundState = {}
+local WARNING_SOUND_REARM = 2
+local function UpdateWarningSound(progress, allowed)
+    if not progress then return end -- unknown/no hunt is not proof of a cleared warning
+    if warningSoundState.questID ~= progress.questID then
+        warningSoundState = { questID = progress.questID, kill = {}, echo = {} }
+    end
+    local now = GetTime and safeToNumber(GetTime())
+    if not now then return end
+    local warningType = publicValue(progress.warningType)
+    local warningText = publicValue(progress.warningText)
+    local kill = warningType == "kill"
+    local echo = warningType == "fixated" or (kill and type(warningText) == "string"
+        and warningText:lower():find("fixated", 1, true) ~= nil)
+    local function Observe(state, present)
+        if present then
+            local new = not state.present
+            state.present = true
+            state.absentSince = nil
+            return new
+        elseif state.present then
+            state.absentSince = state.absentSince or now
+            if now - state.absentSince >= WARNING_SOUND_REARM then
+                state.present = false
+                state.absentSince = nil
+            end
+        end
+        return false
+    end
+    -- Observe both components even when one already caused an edge.
+    local killNew = Observe(warningSoundState.kill, kill)
+    local echoNew = Observe(warningSoundState.echo, echo)
+    if allowed and (killNew or echoNew) then
+        local kit = SOUNDKIT and safeToNumber(SOUNDKIT.RAID_WARNING)
+        if kit and kit > 0 and type(PlaySound) == "function" then
+            -- The client's default UI sound subtype respects sound settings.
+            -- Do not try another channel if sound is unavailable or muted.
+            pcall(PlaySound, kit)
+        end
+    end
 end
 
 local function getPreyProgress()
@@ -1106,6 +1166,7 @@ local function getPreyProgress()
     local stage = 1
     local percent = nil
     local source = "fallback"
+    local percentKind = "stage"
 
     if shouldTrustWidgetData then
         refreshWidgetCacheFromFrame()
@@ -1119,13 +1180,16 @@ local function getPreyProgress()
         end
         if preyWidgetCache.percent ~= nil then
             percent = preyWidgetCache.percent
+            percentKind = preyWidgetCache.percentKind or "widget"
             source = preyWidgetCache.source or "widget"
         end
     end
 
     if percent == nil and not (cacheMatchesQuest and preyWidgetCache and preyWidgetCache.progressState ~= nil) then
-        percent = extractObjectivePercent(questID)
+        local objectiveKind
+        percent, objectiveKind = extractObjectivePercent(questID)
         if percent ~= nil then
+            percentKind = objectiveKind or "objective"
             source = "objective"
         end
     end
@@ -1137,6 +1201,7 @@ local function getPreyProgress()
         end
         stage = getStageFromState(progressState)
         percent = STAGE_PERCENT[stage]
+        percentKind = "stage"
         source = progressState ~= nil and ((cacheMatchesQuest and preyWidgetCache and preyWidgetCache.source) or "stage") or "fallback"
     elseif not cacheMatchesQuest or preyWidgetCache == nil or preyWidgetCache.progressState == nil then
         stage = clamp(math.ceil(percent / 25), 1, MAX_STAGE)
@@ -1177,6 +1242,7 @@ local function getPreyProgress()
     return {
         questID = questID,
         percent = clamp(percent, 0, 100),
+        percentKind = percentKind,
         stage = stage,
         source = source,
         inPreyZone = inPreyZone,
@@ -1441,6 +1507,7 @@ function addon:Refresh()
 
     local db = getDB()
     if not db.shown then
+        UpdateWarningSound(progress, false)
         self.frame:Hide()
         return
     end
@@ -1450,10 +1517,12 @@ function addon:Refresh()
         and (preyWidgetCache.progressState ~= nil or preyWidgetCache.percent ~= nil)
 
     if db.onlyShowInPreyZone and progress.inPreyZone == false and not hasRecentWidgetSignal then
+        UpdateWarningSound(progress, false)
         self.frame:Hide()
         return
     end
 
+    UpdateWarningSound(progress, db.warningSound == true and progress.inPreyZone ~= false)
     self.frame:Show()
     self.bar:SetValue(progress.percent)
     local stageColor = STAGE_COLORS[progress.stage] or STAGE_COLORS[1]
@@ -1466,13 +1535,20 @@ function addon:Refresh()
         self.barGloss:SetColorTexture(glossColor[1], glossColor[2], glossColor[3], glossColor[4])
     end
     if db.showPercentText then
-        self.text:SetFormattedText("%d%%", progress.percent)
+        self.text:SetFormattedText(progress.percentKind == "live" and "%d%%" or "~%d%%", progress.percent)
     else
         self.text:SetText("")
     end
     self.stageText:SetFontObject("GameFontNormalSmall")
     local stageLine
     stageLine = string.format("Stage %d/4", progress.stage)
+    if progress.percentKind == "stage" then
+        stageLine = stageLine .. " (stage est.)"
+    elseif progress.percentKind == "objective" then
+        stageLine = stageLine .. " (objective est.)"
+    elseif progress.percentKind == "widget" then
+        stageLine = stageLine .. " (widget est.)"
+    end
 
     self.stageText:SetText(stageLine)
     if self.stageText:GetStringWidth() > (self.stageText:GetWidth() + 4) then
@@ -1723,6 +1799,18 @@ local function createOptionsPanel()
         function(db, value) db.showWarningText = value end
     )
 
+    local warningSound = createOptionsCheckbox(
+        panel,
+        "Nightmare sound",
+        "Play a UI warning sound when a new Nightmare warning appears while the bar is visible. Off by default.",
+        -455,
+        function(db) return db.warningSound end,
+        function(db, value) db.warningSound = value end
+    )
+    warningSound:ClearAllPoints()
+    warningSound:SetPoint("TOPLEFT", panel, "TOPLEFT", 280, -455)
+    panel.controls[#panel.controls + 1] = warningSound
+
     panel.controls[#panel.controls + 1] = createThemeDropdown(panel, -500)
 
     createOptionsButton(panel, "Reset position", -570, function()
@@ -1799,11 +1887,15 @@ SlashCmdList.EASYPREYPROGRESS = function(msg)
     elseif msg == "zone" then
         db.onlyShowInPreyZone = not db.onlyShowInPreyZone
         print("|cffd6a800EasyPreyProgress|r alleen in prey-zone: " .. (db.onlyShowInPreyZone and "aan" or "uit"))
+    elseif msg == "sound" then
+        db.warningSound = db.warningSound ~= true
+        print("|cffd6a800EasyPreyProgress|r Nightmare sound: " .. (db.warningSound and "on" or "off"))
+        refreshOptionsPanel()
     elseif msg == "blizz" then
         db.hideBlizzardPreyWidget = not db.hideBlizzardPreyWidget
         print("|cffd6a800EasyPreyProgress|r Blizzard prey widget verbergen: " .. (db.hideBlizzardPreyWidget and "aan" or "uit"))
     else
-        print("|cffd6a800EasyPreyProgress|r commands: /epp options, /epp show, /epp hide, /epp reset, /epp zone, /epp blizz")
+        print("|cffd6a800EasyPreyProgress|r commands: /epp options, /epp show, /epp hide, /epp reset, /epp zone, /epp blizz, /epp sound")
     end
 
     if addon.frame then
